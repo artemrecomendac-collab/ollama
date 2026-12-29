@@ -173,6 +173,68 @@ func TestHistoryReadsOldChats(t *testing.T) {
 	}
 }
 
+func TestChatMetadataKeepsMessages(t *testing.T) {
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+	output := raw(map[string]string{"content": strings.Repeat("x", 80<<10) + "the end"})
+	c := store.Chat{ID: "old", Title: "Search", CreatedAt: time.Now(), Messages: []store.Message{
+		{Role: "user", Content: "search", Attachments: []store.File{{Filename: "notes.txt", Data: []byte("notes")}}},
+		{Role: "assistant", ToolCalls: []store.ToolCall{{Type: "function", Function: store.ToolFunction{Name: "web_fetch", Arguments: "{}"}}}},
+		{Role: "tool", ToolName: "web_fetch", Content: string(*output), ToolResult: output},
+	}}
+	if err := s.Store.SetChat(c, 0); err != nil {
+		t.Fatal(err)
+	}
+	read := func() *store.Chat {
+		t.Helper()
+		if !s.history.flush() {
+			t.Fatal("save failed")
+		}
+		got, err := s.Store.Chat(c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	before := read()
+	snap := handle[Snapshot](t, s, "chat.open", map[string]string{"id": c.ID})
+	if snap.Blocks[1].Output != clip(string(*output)) {
+		t.Fatal("expected a shortened result on the page")
+	}
+	for _, change := range []struct {
+		op               string
+		args             map[string]any
+		pinned, archived bool
+	}{
+		{"chat.rename", map[string]any{"id": c.ID, "title": "New"}, false, false},
+		{"chat.mark", map[string]any{"id": c.ID, "pinned": true}, true, false},
+		{"chat.mark", map[string]any{"id": c.ID, "archived": true}, false, true},
+	} {
+		handle[any](t, s, change.op, change.args)
+		got := read()
+		if got.Title != "New" || got.Pinned != change.pinned || got.Archived != change.archived {
+			t.Errorf("metadata after %v = %q, %v, %v", change.args, got.Title, got.Pinned, got.Archived)
+		}
+		if !reflect.DeepEqual(got.Messages, before.Messages) {
+			t.Errorf("messages changed after %v", change.args)
+		}
+	}
+
+	// A title change must not suppress a queued transcript save, either.
+	s.chats.mu.Lock()
+	s.chats.add(s.chats.views[c.ID], Block{Kind: "user", Text: "more"})
+	s.chats.mu.Unlock()
+	s.chats.rename(c.ID, "Latest", "")
+	got := read()
+	if got.Title != "Latest" || got.Messages[len(got.Messages)-1].Content != "more" {
+		t.Fatal("lost a pending change")
+	}
+	_, blocks, _, err := s.history.read(c.ID)
+	if err != nil || blocks[1].Output != string(*output) {
+		t.Fatalf("lost full tool result after continuing chat: %v", err)
+	}
+}
+
 // TestHistoryReadsBrowsing checks what gpt-oss did on the web in a chat the
 // Ollama app kept: each call is this app's own, with what it gave, and what
 // the reply cites is a link.
