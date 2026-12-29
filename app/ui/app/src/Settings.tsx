@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { call, computer } from "./bridge";
+import { call, computer, windows } from "./bridge";
 import {
   keep,
   refresh,
   refreshAccount,
   setPrefs,
+  setStartAtLogin,
   showThinking,
   signOut,
   signedOut,
@@ -32,6 +33,8 @@ export function Settings() {
   const auto = useStore(autoWorks);
   const asked = useStore((s) => s.asked);
   const [o, oError] = useKept("ollama");
+  const [startup, startupError] = useKept("startup");
+  const [changingStartup, setChangingStartup] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [saved, flash] = useSaved();
   useEffect(() => {
@@ -67,6 +70,12 @@ export function Settings() {
     if (await setPrefs(p)) flash();
   };
 
+  const startAtLogin = async (enabled: boolean) => {
+    setChangingStartup(true);
+    if (await setStartAtLogin(enabled)) flash();
+    setChangingStartup(false);
+  };
+
   // reset puts every setting on the page back as it was at first.
   const reset = async () => {
     setResetting(true);
@@ -82,13 +91,30 @@ export function Settings() {
       if (await setPrefs({ ...first, appearance: "" })) flash();
     } catch (err) {
       toast(err);
+      refresh("ollama").catch(() => {});
     }
+    refresh("startup").catch(() => {});
     setResetting(false);
   };
 
   // The page waits for everything it shows, so nothing fills in after. If
   // the Ollama card's settings couldn't be read, it's left out.
-  if (!app || !asked || (!o && !oError)) return <section className="flex-1" />;
+  if (
+    !app ||
+    !asked ||
+    (!o && !oError) ||
+    (startup === undefined && !startupError)
+  )
+    return <section className="flex-1" />;
+
+  let startupDetail = "Run Ollama in the background when you sign in.";
+  if (startupError) {
+    startupDetail = "Couldn't check whether Ollama starts at login.";
+  } else if (startup?.locked) {
+    startupDetail = windows
+      ? "Enable Ollama in Task Manager under Startup apps."
+      : "Allow Ollama in System Settings under Login Items.";
+  }
 
   return (
     <Page>
@@ -129,6 +155,23 @@ export function Settings() {
                     label="Web search"
                     checked={app.prefs.webSearch}
                     onChange={(webSearch) => prefs({ webSearch })}
+                  />
+                }
+              />
+            )}
+            {(startup || startupError) && (
+              <Row
+                icon="power"
+                label="Start at login"
+                detail={startupDetail}
+                control={
+                  <Switch
+                    label="Start at login"
+                    checked={!!startup?.enabled}
+                    disabled={
+                      changingStartup || !!startupError || startup?.locked
+                    }
+                    onChange={startAtLogin}
                   />
                 }
               />
@@ -266,7 +309,7 @@ export function Settings() {
               </a>
             ))}
           </nav>
-          <Pill onClick={reset} disabled={resetting || !o}>
+          <Pill onClick={reset} disabled={resetting || changingStartup || !o}>
             {resetting ? "Resetting…" : "Reset to defaults"}
           </Pill>
         </div>

@@ -22,6 +22,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/ollama/ollama/app/ui"
 	"github.com/ollama/ollama/app/updater"
 	"github.com/ollama/ollama/app/version"
 	"golang.org/x/sys/unix"
@@ -41,9 +42,8 @@ var ollamaPath = func() string {
 }()
 
 var (
-	isApp           = updater.BundlePath != ""
-	appLogPath      = filepath.Join(os.Getenv("HOME"), ".ollama", "logs", "app.log")
-	launchAgentPath = filepath.Join(os.Getenv("HOME"), "Library", "LaunchAgents", "com.ollama.ollama.plist")
+	isApp      = updater.BundlePath != ""
+	appLogPath = filepath.Join(os.Getenv("HOME"), ".ollama", "logs", "app.log")
 )
 
 // StartUI shows the window at one of the app's paths, such as /settings.
@@ -420,7 +420,7 @@ func UpdateAvailable(ver string) error {
 	return nil
 }
 
-func osRun(_ func(), hasCompletedFirstRun, startHidden bool, _ string) {
+func osRun(_ func(), startHidden bool, _ string) {
 	handoffSignal := make(chan os.Signal, 1)
 	handoffDone := make(chan struct{})
 	signal.Notify(handoffSignal, syscall.SIGUSR1)
@@ -435,7 +435,9 @@ func osRun(_ func(), hasCompletedFirstRun, startHidden bool, _ string) {
 		}
 	}()
 
-	registerLaunchAgent(hasCompletedFirstRun)
+	if isApp && !devMode {
+		C.removeLegacyLoginItems()
+	}
 	go serveClaude()
 
 	// Run the native macOS app
@@ -462,11 +464,33 @@ func revealCommand(path string, folder bool) *exec.Cmd {
 	return exec.Command("open", "-R", path)
 }
 
-func registerLaunchAgent(hasCompletedFirstRun bool) {
-	// Remove any stale Login Item registrations
-	C.unregisterSelfFromLoginItem()
+type launchAgent struct{}
 
-	C.registerSelfAsLoginItem(C._Bool(hasCompletedFirstRun))
+func systemLoginItem() ui.LoginItem {
+	if !isApp {
+		return nil
+	}
+	return launchAgent{}
+}
+
+func (launchAgent) Status() (ui.LoginStatus, error) {
+	status := C.loginItemStatus()
+	return ui.LoginStatus{
+		Enabled: status == C.SMAppServiceStatusEnabled,
+		Locked:  status == C.SMAppServiceStatusRequiresApproval,
+	}, nil
+}
+
+func (item launchAgent) SetEnabled(enabled bool) error {
+	status, err := item.Status()
+	if err != nil || status.Locked || status.Enabled == enabled {
+		return err
+	}
+	if msg := C.setLoginItemEnabled(C.bool(enabled)); msg != nil {
+		defer C.free(unsafe.Pointer(msg))
+		return errors.New(C.GoString(msg))
+	}
+	return nil
 }
 
 func logStartup() {
@@ -489,15 +513,16 @@ func logStartup() {
 }
 
 func runInBackground() {
+	// Registering a RunAtLoad agent can start it immediately. Don't have
+	// the new instance take over from the app that just registered it.
+	if running, err := darwinOtherOllamaProcesses(); err == nil && len(running) > 0 {
+		return
+	}
 	cmd := exec.Command(filepath.Join(updater.BundlePath, "Contents", "MacOS", "Ollama"), "hidden")
-	if cmd != nil {
-		err := cmd.Run()
-		if err != nil {
-			slog.Error("failed to run Ollama", "bundlePath", updater.BundlePath, "error", err)
-			os.Exit(1)
-		}
-	} else {
-		slog.Error("failed to start Ollama in background", "bundlePath", updater.BundlePath)
+	// Unregistering the agent stops its process group. Keep the app running.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Run(); err != nil {
+		slog.Error("failed to run Ollama", "bundlePath", updater.BundlePath, "error", err)
 		os.Exit(1)
 	}
 }

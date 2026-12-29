@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <Security/Security.h>
+#import <ServiceManagement/ServiceManagement.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -40,6 +41,7 @@ void updateAvailable();
 void requestUpdate();
 void quit();
 void uiRequest(char *path);
-void registerSelfAsLoginItem(bool firstTimeRun);
-void unregisterSelfFromLoginItem();
+SMAppServiceStatus loginItemStatus(void);
+char *setLoginItemEnabled(bool enabled);
+void removeLegacyLoginItems(void);
 void handleConnectURL();

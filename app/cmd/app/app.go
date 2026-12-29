@@ -221,12 +221,17 @@ func main() {
 
 	upd := &updater.Updater{Store: st}
 
+	var login ui.LoginItem
+	if !devMode {
+		login = systemLoginItem()
+	}
 	var restarting sync.Mutex
 	page, err = ui.New(ctx, ui.NewClient(), st, ui.Host{
 		PickFolder: pickFolder,
 		PickFiles:  pickFiles,
 		SaveFile:   saveFile,
 		Appearance: setAppearance,
+		LoginItem:  login,
 		RestartServer: func() {
 			restarting.Lock()
 			defer restarting.Unlock()
@@ -277,16 +282,8 @@ func main() {
 		}
 	}
 
-	hasCompletedFirstRun, err := st.HasCompletedFirstRun()
-	if err != nil {
-		slog.Error("failed to load has completed first run", "error", err)
-	}
-
-	if !hasCompletedFirstRun {
-		err = st.SetHasCompletedFirstRun(true)
-		if err != nil {
-			slog.Error("failed to set has completed first run", "error", err)
-		}
+	if err := setupLoginItem(st, login); err != nil {
+		slog.Warn("unable to set up startup at login", "error", err)
 	}
 
 	// capture SIGINT and SIGTERM signals and gracefully shutdown the app
@@ -306,7 +303,7 @@ func main() {
 		slog.Debug("no URL scheme request to handle")
 	}
 
-	osRun(cancel, hasCompletedFirstRun, startHidden, urlSchemeRequest)
+	osRun(cancel, startHidden, urlSchemeRequest)
 
 	slog.Info("stopping the chats")
 	closeChats()
@@ -314,6 +311,22 @@ func main() {
 	slog.Info("shutting down ollama server")
 	cancel()
 	<-done
+}
+
+// Register only on the first run. A missing login item on later launches
+// means the person turned it off, either here or in the operating system.
+func setupLoginItem(st *store.Store, item ui.LoginItem) error {
+	if item == nil {
+		return nil
+	}
+	done, err := st.HasCompletedFirstRun()
+	if err != nil || done {
+		return err
+	}
+	if err := st.SetHasCompletedFirstRun(true); err != nil {
+		return err
+	}
+	return item.SetEnabled(true)
 }
 
 func runInitialWindowsUI(

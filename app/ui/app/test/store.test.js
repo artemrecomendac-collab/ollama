@@ -47,6 +47,20 @@ beforeEach(async () => {
   await page.openChat("a");
 });
 
+test("startup saves only the login item and checks the OS accepted it", async (t) => {
+  t.after(() => delete go["startup.set"]);
+  const changes = [];
+  go["startup.set"] = ({ enabled }) => {
+    changes.push(enabled);
+    return { enabled: false, locked: enabled };
+  };
+  const from = asked.length;
+  assert.equal(await page.setStartAtLogin(false), true);
+  assert.equal(await page.setStartAtLogin(true), false);
+  assert.deepEqual(changes, [false, true]);
+  assert.deepEqual(asked.slice(from), ["startup.set", "startup.set"]);
+});
+
 test("files still being read when another chat opens go to the first", async () => {
   let read;
   const added = page.addFiles(new Promise((r) => (read = r)));

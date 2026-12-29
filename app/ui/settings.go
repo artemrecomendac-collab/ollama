@@ -174,6 +174,19 @@ func (s *Server) setPrefs(change json.RawMessage) error {
 	return nil
 }
 
+// LoginItem is kept by the operating system. Only an explicit change should
+// write it, as someone may have turned it off outside of Ollama.
+type LoginItem interface {
+	Status() (LoginStatus, error)
+	SetEnabled(bool) error
+}
+
+type LoginStatus struct {
+	Enabled bool `json:"enabled"`
+	// Locked means the person must allow startup in the system settings.
+	Locked bool `json:"locked,omitempty"`
+}
+
 // Ollama is how Ollama itself runs, as Settings shows it.
 type Ollama struct {
 	// Cloud turns on cloud models and web search. CloudLocked says
@@ -274,7 +287,13 @@ func (s *Server) reset(ctx context.Context) error {
 		return err
 	}
 	o.Cloud, o.Expose, o.Models, o.ContextLength, o.AutoUpdate = true, false, "", 0, true
-	return s.setOllama(o)
+	if err := s.setOllama(o); err != nil {
+		return err
+	}
+	if s.Host.LoginItem != nil {
+		return s.Host.LoginItem.SetEnabled(true)
+	}
+	return nil
 }
 
 // onboarding reports whether the person still has onboarding to do.
