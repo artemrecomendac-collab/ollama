@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -14,13 +16,40 @@ import (
 func TestFailedStartDoesNotSearchForOtherServers(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
-	t.Setenv("PATH", dir)
 	oldPID, oldLog := pidFile, serverLogPath
 	pidFile, serverLogPath = filepath.Join(dir, "ollama.pid"), filepath.Join(dir, "server.log")
 	defer func() { pidFile, serverLogPath = oldPID, oldLog }()
 
-	// Never enumerate or signal real processes, even if the sweep comes back.
-	if err := os.WriteFile(filepath.Join(dir, "pgrep"), []byte("#!/bin/sh\necho called > \"$HOME/searched\"\n"), 0o700); err != nil {
+	// Stand in for an independently started server. grep waits for stdin.
+	other := exec.CommandContext(t.Context(), "/usr/bin/grep", "serve")
+	other.Args[0] = "ollama"
+	other.Env = append(os.Environ(), "OLLAMA_HOST=127.0.0.1:41235")
+	input, err := other.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		input.Close()
+		if err := other.Wait(); err != nil {
+			t.Errorf("independent server stopped: %v", err)
+		}
+	}()
+
+	// Restrict process discovery to our stand-in, even if the sweep comes back.
+	t.Setenv("PATH", dir)
+	t.Setenv("OLLAMA_HOST", "127.0.0.1:41234")
+	if err := os.Symlink("/bin/ps", filepath.Join(dir, "ps")); err != nil {
+		t.Fatal(err)
+	}
+	pid := other.Process.Pid
+	if !ollamaServeProcess(pid) {
+		t.Fatal("stand-in wasn't recognized as ollama serve")
+	}
+	pgrep := "#!/bin/sh\necho called > \"$HOME/searched\"\necho " + strconv.Itoa(pid) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "pgrep"), []byte(pgrep), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	// Move the failing executable so the next launch ends the restart loop.
@@ -40,6 +69,9 @@ func TestFailedStartDoesNotSearchForOtherServers(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "searched")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("looked for unrelated servers after exit 1: %v", err)
+		t.Errorf("looked for unrelated servers after exit 1: %v", err)
+	}
+	if _, err := input.Write([]byte("serve\n")); err != nil {
+		t.Error(err)
 	}
 }
