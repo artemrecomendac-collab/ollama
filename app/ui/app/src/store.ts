@@ -52,8 +52,8 @@ export type State = {
   environment: boolean;
   // search is what its list is searched for, or null while it isn't.
   search: string | null;
-  // said is where it was said, in the chats found by more than their names.
-  said: Record<string, string>;
+  // said is where the text was found, or null while messages are searched.
+  said: Record<string, string> | null;
   // autoHere is the model on this computer that Auto was last found to work
   // with.
   autoHere: string;
@@ -465,8 +465,7 @@ export function selection(s: State) {
   const chat = s.open?.chat;
   if (!chat) return s.app?.prefs;
   const pick = s.picks[chat.id] ?? chat;
-  if (s.app?.cloudOff && /(:cloud|-cloud)$/.test(pick.model ?? ""))
-    return s.app.prefs;
+  if (s.app?.cloudOff && isCloud(pick.model)) return s.app.prefs;
   return pick;
 }
 
@@ -996,10 +995,11 @@ export function removeModel(m: Model) {
   back(true);
   const timer = setTimeout(async () => {
     try {
-      const names = [m.name, ...(m.also ?? [])];
-      for (const model of names) await call("model.delete", { model });
-      const next = kept.here?.find((o) => o.name !== m.name && listedHere(o));
-      if (names.includes(state.app?.prefs.model ?? "") && next)
+      await call("model.delete", { model: m.name });
+      const next = kept.models?.models.find(
+        (o) => !o.cloud && o.installed && !state.removing.includes(o.name),
+      );
+      if (catalogName(state.app?.prefs.model) === m.name && next)
         await setPrefs({ model: next.name, effort: "" });
     } catch (err) {
       toast(err);
@@ -1012,10 +1012,6 @@ export function removeModel(m: Model) {
     back(false);
   });
 }
-
-// listedHere says a model here can chat, as those listed to pick from can.
-const listedHere = (m: Model) =>
-  !!kept.models?.models.some((o) => o.name === m.name && o.installed);
 
 export function pull(model: string) {
   set({ pulls: { ...state.pulls, [model]: { model, completed: 0 } } });
@@ -1034,6 +1030,32 @@ export function update(model: string) {
   pull(model);
 }
 
+// Only a source tag asks for cloud by name. A namespace like cloud/
+// can be a perfectly ordinary local model.
+export const cloudTag = (name = "") => /:([^/:]+-)?cloud$/i.test(name.trim());
+
+// :local constrains a request, but isn't part of the installed name.
+export const catalogName = (name = "") => name.replace(/:local$/i, "");
+
+export const isCloud = (name = "") =>
+  cloudTag(name) || !!kept.models?.models.find((m) => m.name === name)?.cloud;
+
+// A typed command has no menu row to show which source would be used.
+// Match the source it requested even if the registry returns only one.
+async function namedModel(text: string) {
+  const cloud = cloudTag(text);
+  const found = await lookUp(text);
+  const choice = found.find((m) =>
+    cloud ? m.cloud : !m.cloud && !isCloud(m.name),
+  );
+  if (choice) return choice;
+  if (!cloud && found.length)
+    throw new Error(
+      "No local model found. Choose a cloud model explicitly to use it.",
+    );
+  throw new Error(`No model called ${text}`);
+}
+
 // pickModel uses a model picked in the model menu. One that isn't here
 // downloads once there's a message for it. One found on ollama.com is listed
 // from then on, which for one in the cloud takes a download now, of next to
@@ -1042,12 +1064,12 @@ export function pickModel(model: Model | string) {
   // /model can name a model we still have to look up. Count that time
   // as part of the pick, before the person can send another message.
   return savePrefs(async () => {
-    const m = typeof model === "string" ? (await lookUp(model))[0] : model;
-    if (!m) throw new Error(`No model called ${model}`);
+    const m = typeof model === "string" ? await namedModel(model) : model;
     const list = kept.models;
-    const known = list?.models.find((k) => k.name === m.name);
+    const name = catalogName(m.name);
+    const known = list?.models.find((k) => k.name === name);
     if (list && !known)
-      keep("models", { ...list, models: [...list.models, m] });
+      keep("models", { ...list, models: [...list.models, { ...m, name }] });
     if (!known && m.cloud) pull(m.name);
     return { model: m.name, effort: "" };
   }, state.open?.chat.id);
@@ -1173,7 +1195,7 @@ export function answer(allow: boolean, always = false) {
 // or one here with enough context to review its own calls.
 export const autoWorks = (s: State) => {
   const model = selectedModel(s);
-  return /(:cloud|-cloud)$/.test(model) || (!!model && s.autoHere === model);
+  return isCloud(model) || (!!model && s.autoHere === model);
 };
 
 // foundAuto notes whether Auto works with a model on this computer.
@@ -1203,22 +1225,38 @@ export function changeLast() {
 
 // search searches the sidebar's list, opening it, or with null, stops. Chats
 // are found by name at once, and by what was said in them a moment later.
-let searches = 0;
+let searching: Promise<void> | undefined;
 export function search(query: string | null) {
   if (query !== null && !state.sidebar) toggleSidebar();
-  const n = ++searches;
   const text = query?.trim() ?? "";
-  set({ search: query, ...(text.length < 2 && { said: {} }) });
-  if (text.length < 2) return;
-  setTimeout(() => {
-    if (n !== searches) return;
-    call<Found[]>("chat.search", { text })
-      .then((found) => {
-        if (n !== searches) return;
+  if (text.length < 2) {
+    searching = undefined;
+    set({ search: query, said: {} });
+    return;
+  }
+  const current = () => searching === pending && state.search === query;
+  const pending = new Promise<void>((resolve) => setTimeout(resolve, 120)).then(
+    async () => {
+      if (!current()) return;
+      const found = await call<Found[]>("chat.search", { text }).catch(
+        () => [],
+      );
+      if (current())
         set({ said: Object.fromEntries(found.map((f) => [f.id, f.text])) });
-      })
-      .catch(() => {});
-  }, 120);
+    },
+  );
+  searching = pending;
+  set({ search: query, said: null });
+}
+
+// Return belongs to the query on screen when it was pressed. Typing more,
+// closing search or opening another chat cancels it.
+export async function firstMatch() {
+  const pending = searching;
+  const n = opens;
+  await pending;
+  if (pending === searching && n === opens && state.search !== null)
+    return listed()[0];
 }
 
 const named = (c: Summary, q: string) => c.title.toLowerCase().includes(q);
@@ -1227,7 +1265,7 @@ const named = (c: Summary, q: string) => c.title.toLowerCase().includes(q);
 // doesn't.
 export function saidIn(c: Summary, s: State = state): string {
   const q = s.search?.trim().toLowerCase();
-  return q && !named(c, q) ? (s.said[c.id] ?? "") : "";
+  return q && !named(c, q) ? (s.said?.[c.id] ?? "") : "";
 }
 
 // listed are the chats in the list's order: the pinned ones, then the rest,
@@ -1244,6 +1282,6 @@ export function listed({
     (q && !named(c, q) ? 2 : 0) +
     (c.pinned && !q ? 0 : 1);
   return chats
-    .filter((c) => (q ? named(c, q) || c.id in said : !c.archived))
+    .filter((c) => (q ? named(c, q) || (said && c.id in said) : !c.archived))
     .sort((a, b) => place(a) - place(b));
 }

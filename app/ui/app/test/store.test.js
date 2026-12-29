@@ -173,6 +173,100 @@ test("an edit waits for a model named with /model to be found", async () => {
   ]);
 });
 
+test("a typed model name never implicitly picks the cloud", async () => {
+  go["prefs.set"] = ({ prefs }) => ({ prefs });
+  const remote = { name: "huge:cloud", cloud: true };
+  const local = { name: "huge", cloud: false };
+  go["model.find"] = () => [remote, local];
+  assert.equal(await page.pickModel("huge"), true);
+  assert.equal(page.selectedModel(page.get()), "huge");
+  assert.equal(await page.pickModel("huge:cloud"), true);
+  assert.equal(page.selectedModel(page.get()), "huge:cloud");
+  go["model.find"] = () => [{ name: "huge:local", cloud: false }];
+  assert.equal(await page.pickModel("huge:local"), true);
+  assert.equal(page.selectedModel(page.get()), "huge:local");
+
+  go["model.find"] = () => [{ name: "only:cloud", cloud: true }];
+  const requests = [];
+  go["chat.send"] = (args) => requests.push(args);
+  const picking = page.pickModel("only:local");
+  await page.send("private", [photo]);
+  assert.equal(await picking, false);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(page.draftOf("a"), { text: "private", files: [photo] });
+  assert.equal(await page.pickModel("only"), false);
+  assert.equal(await page.pickModel("only:cloud"), true);
+  // A remote alias can have the same name as a registry download.
+  page.keep("models", { models: [{ name: "alias", cloud: true }] });
+  go["model.find"] = () => [{ name: "alias", cloud: false }];
+  assert.equal(await page.pickModel("alias"), false);
+});
+
+test("removing one model leaves its other names installed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const deleted = [];
+  const m = { name: "development", also: ["stable", "v1"], installed: true };
+  go["model.delete"] = ({ model }) => deleted.push(model);
+  go["model.here"] = () => [];
+  const next = { name: "stable", installed: true };
+  go["model.list"] = () => ({ models: [next] });
+  page.keep("models", { models: [m, next] });
+  const saved = [];
+  go["prefs.set"] = ({ prefs }) => {
+    saved.push(prefs.model);
+    return { prefs };
+  };
+  await page.pickModel({ name: "development:local", installed: true });
+  page.removeModel(m);
+  t.mock.timers.tick(7000);
+  await new Promise(setImmediate);
+  assert.deepEqual(deleted, ["development"]);
+  assert.deepEqual(saved, ["development:local", "stable"]);
+  page.removeModel({ name: "stable" });
+  await page.undo();
+  t.mock.timers.tick(7000);
+  assert.deepEqual(deleted, ["development"]);
+});
+
+test("Enter waits for the current search and ignores superseded results", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const id of ["yellow", "green"])
+    ollama.event({ type: "chat.changed", chat: chat(id) });
+  const pending = {};
+  go["chat.search"] = ({ text }) =>
+    new Promise((resolve) => (pending[text] = resolve));
+  const begin = async (query) => {
+    page.search(query);
+    t.mock.timers.tick(120);
+    await new Promise(setImmediate);
+  };
+  await begin("banana");
+  pending.banana([{ id: "yellow", text: "banana yellow" }]);
+  await new Promise(setImmediate);
+  assert.equal(page.listed()[0].id, "yellow");
+
+  page.search("banana green");
+  assert.deepEqual(page.listed(), []);
+  const enter = page.firstMatch();
+  t.mock.timers.tick(120);
+  await new Promise(setImmediate);
+  pending["banana green"]([{ id: "green", text: "banana green" }]);
+  assert.equal((await enter).id, "green");
+
+  await begin("earlier");
+  const stale = page.firstMatch();
+  await begin("later");
+  pending.later([]);
+  pending.earlier([{ id: "yellow", text: "earlier" }]);
+  assert.equal(await stale, undefined);
+  assert.deepEqual(page.listed(), []);
+  await begin("dismissed");
+  const dismissed = page.firstMatch();
+  page.search(null);
+  pending.dismissed([{ id: "yellow", text: "dismissed" }]);
+  assert.equal(await dismissed, undefined);
+});
+
 test("files still being read when another chat opens go to the first", async () => {
   let read;
   const added = page.addFiles(new Promise((r) => (read = r)));
