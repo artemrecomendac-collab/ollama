@@ -501,7 +501,7 @@ func (cs *chats) stir() {
 
 // replaced tells the page a chat's blocks aren't the ones it had.
 func (cs *chats) replaced(v *view) {
-	cs.events.Emit("chat.replaced", map[string]any{"id": v.info.ID, "blocks": append([]Block{}, v.blocks...)})
+	cs.events.Emit("chat.replaced", map[string]any{"id": v.info.ID, "blocks": v.pageBlocks()})
 }
 
 // add appends a block and tells the page.
@@ -607,14 +607,18 @@ func (v *view) summary() Summary {
 }
 
 func (v *view) transcript() Transcript {
-	// Limit old tool results only in the page's copy. A later save needs the full output.
+	return Transcript{Chat: v.summary(), Blocks: v.pageBlocks(), Queued: v.queuedUp()}
+}
+
+// Limit old tool results only in the page's copy. A later save needs the full output.
+func (v *view) pageBlocks() []Block {
 	blocks := append([]Block{}, v.blocks...)
 	for i := range blocks {
 		if blocks[i].Kind == "tool" {
 			blocks[i].Output = clip(blocks[i].Output)
 		}
 	}
-	return Transcript{Chat: v.summary(), Blocks: blocks, Queued: v.queuedUp()}
+	return blocks
 }
 
 // title is how a chat is named: its title, or its first message.

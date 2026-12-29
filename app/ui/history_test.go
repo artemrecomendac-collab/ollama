@@ -235,6 +235,60 @@ func TestChatMetadataKeepsMessages(t *testing.T) {
 	}
 }
 
+// Editing a later message sends the earlier blocks to the page again.
+// A long tool result stays complete in history and short on the page.
+func TestEditKeepsToolResult(t *testing.T) {
+	ts := httptest.NewServer(&model{})
+	defer ts.Close()
+	t.Setenv("OLLAMA_HOST", ts.URL)
+	s := newServer(t, filepath.Join(t.TempDir(), "db.sqlite"))
+	defer s.Close()
+
+	output := strings.Repeat("x", 80<<10) + "the end"
+	c := store.Chat{ID: "old", Title: "Search", CreatedAt: time.Now(), Messages: []store.Message{
+		{Role: "user", Content: "first"},
+		{Role: "assistant", ToolCalls: []store.ToolCall{{Type: "function", Function: store.ToolFunction{Name: "bash", Arguments: "{}"}}}},
+		{Role: "tool", ToolName: "bash", Content: output},
+		{Role: "assistant", Content: "done", Model: "fake"},
+		{Role: "user", Content: "second"},
+		{Role: "assistant", Content: "done", Model: "fake"},
+	}}
+	if err := s.Store.SetChat(c, 0); err != nil {
+		t.Fatal(err)
+	}
+	snap := handle[Snapshot](t, s, "chat.open", map[string]string{"id": c.ID})
+	if got := blockKinds(snap.Blocks); got != "user tool text end user text end" {
+		t.Fatalf("blocks = %s", got)
+	}
+	handle[any](t, s, "chat.edit", map[string]string{"id": c.ID, "block": snap.Blocks[4].ID, "text": "instead"})
+	waitDone(t, s, c.ID)
+	if !s.history.flush() {
+		t.Fatal("save failed")
+	}
+	_, blocks, _, err := s.history.read(c.ID)
+	if err != nil || len(blocks) < 2 || blocks[1].Output != output {
+		t.Fatalf("lost full tool result after edit: %v", err)
+	}
+	events, _, cancel := s.Events.Subscribe(snap.Seq)
+	defer cancel()
+	for _, e := range events {
+		var msg struct {
+			Type   string
+			Blocks []Block
+		}
+		if err := json.Unmarshal(e.JSON, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Type == "chat.replaced" {
+			if len(msg.Blocks) < 2 || msg.Blocks[1].Output != clip(output) {
+				t.Error("expected a shortened result on the page after edit")
+			}
+			return
+		}
+	}
+	t.Fatal("no replacement event")
+}
+
 // TestHistoryReadsBrowsing checks what gpt-oss did on the web in a chat the
 // Ollama app kept: each call is this app's own, with what it gave, and what
 // the reply cites is a link.
